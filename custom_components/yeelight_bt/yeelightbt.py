@@ -107,6 +107,8 @@ class Lamp:
         # only one connection attempt at a time (poll and service calls overlap);
         # callers arriving meanwhile share its result
         self._connect_job: asyncio.Task | None = None
+        # True while pair() waits for the answer of the lamp
+        self._pairing_active = False
         self._read_service = False
         self._is_client_bluez = True
 
@@ -233,6 +235,10 @@ class Lamp:
                 # since we have no feedback
                 # we wait longer on first connection in case need to push button...
                 await asyncio.sleep(0.3 if self.versions else 10)
+                if self._client is None or not self._client.is_connected:
+                    # connection lost while waiting: do not claim to be paired
+                    _LOGGER.debug("Connection lost while waiting after pairing")
+                    return
                 # now we are assuming that we paired successfully
                 self._conn = Conn.PAIRED
                 # ensure we get state straight away after connection
@@ -261,6 +267,7 @@ class Lamp:
                 await self._client.write_gatt_char(CONTROL_UUID, bits)
                 return
             self._pair_resp_event.clear()
+            self._pairing_active = True
             await self._client.write_gatt_char(CONTROL_UUID, bits)
             # wait after pairing to receive notif of pair result:
             await asyncio.wait_for(self._pair_resp_event.wait(), PAIR_TIMEOUT)
@@ -273,6 +280,8 @@ class Lamp:
                 self._conn = Conn.UNPAIRED
         except BleakError as err:
             _LOGGER.error(f"Pairing: BleakError: {err}")
+        finally:
+            self._pairing_active = False
 
     async def disconnect(self) -> None:
         job = self._connect_job
@@ -453,7 +462,11 @@ class Lamp:
 
         if res_type == RES_PAIR:  # pairing result
             pair_mode = struct.unpack("xxB15x", data)[0]
-            if pair_mode == 0x01:  # The lamp is requesting pairing. push small button!
+            if pair_mode == 0x01 and not self._pairing_active:
+                # too late: nobody waits for the answer any more. Do not enter
+                # PAIRING, as that would block every new connection attempt.
+                _LOGGER.debug("Ignoring late pairing request of the lamp")
+            elif pair_mode == 0x01:  # The lamp is requesting pairing. push small button!
                 _LOGGER.error(
                     "Yeelight pairing request: Push the little button of the lamp now! (All commands will be ignored until the lamp is paired)"
                 )

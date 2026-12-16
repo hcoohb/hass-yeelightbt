@@ -206,6 +206,40 @@ class ConnectionTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await caller
 
+    async def test_candela_connection_lost_after_pairing_is_not_available(self):
+        lamp = yb.Lamp(FakeDevice("yeelight_ms_x"))
+        real_sleep = asyncio.sleep
+        # a backend that looks like bleak's BlueZ backend
+        bluez = type(
+            "BleakClientBlueZDBus",
+            (),
+            {"__module__": "bleak.backends.bluezdbus.client"},
+        )
+        client = FakeClient(lamp, pair_answer=None)
+        client._backend = bluez()
+
+        async def fake_establish(*args, **kwargs):
+            return client
+
+        async def fast_sleep(delay, *args):
+            if delay == 10:  # the long wait after the first pairing
+                client.is_connected = False
+                lamp.diconnected_cb(client)
+            await real_sleep(0)
+
+        with mock.patch.object(yb, "establish_connection", fake_establish), \
+                mock.patch.object(yb.asyncio, "sleep", fast_sleep):
+            await asyncio.wait_for(lamp.connect(), 2)
+        self.assertFalse(lamp.available)
+        self.assertEqual(lamp._conn, yb.Conn.DISCONNECTED)
+
+    async def test_late_button_request_does_not_block_new_attempts(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        lamp._conn = yb.Conn.UNPAIRED
+        # "push the button" arrives although nobody waits for pairing any more
+        lamp.notification_handler(0, bytes([0, yb.RES_PAIR, 0x01]) + bytes(15))
+        self.assertEqual(lamp._conn, yb.Conn.UNPAIRED)
+
     async def test_unanswered_button_request_allows_new_pairing(self):
         lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
         real_sleep = asyncio.sleep
