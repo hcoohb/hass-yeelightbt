@@ -166,6 +166,46 @@ class ConnectionTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(calls), 1)
 
+    async def test_connection_lost_while_pairing_ends_the_wait(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        real_sleep = asyncio.sleep
+        client = FakeClient(lamp, pair_answer=None)
+
+        async def fake_establish(*args, **kwargs):
+            return client
+
+        async def fast_sleep(delay, *args):
+            await real_sleep(0)
+
+        async def drop_soon():
+            await real_sleep(0.05)
+            client.is_connected = False
+            lamp.diconnected_cb(client)
+
+        with mock.patch.object(yb, "establish_connection", fake_establish), \
+                mock.patch.object(yb.asyncio, "sleep", fast_sleep):
+            # default PAIR_TIMEOUT (30 s) must not be needed
+            await asyncio.wait_for(
+                asyncio.gather(lamp.connect(), drop_soon()), 2
+            )
+        self.assertEqual(lamp._conn, yb.Conn.DISCONNECTED)
+
+    async def test_disconnect_cancels_running_attempt(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        started = asyncio.Event()
+
+        async def fake_establish(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(60)  # stuck connecting
+
+        with mock.patch.object(yb, "establish_connection", fake_establish):
+            caller = asyncio.ensure_future(lamp.connect())
+            await started.wait()
+            await asyncio.wait_for(lamp.disconnect(), 2)
+            self.assertTrue(lamp._connect_job.done())
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+
     async def test_unanswered_button_request_allows_new_pairing(self):
         lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
         real_sleep = asyncio.sleep

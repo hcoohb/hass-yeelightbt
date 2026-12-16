@@ -152,6 +152,8 @@ class Lamp:
         #     return
         self._mode = None  # lamp not available
         self._conn = Conn.DISCONNECTED
+        # end a pairing wait in progress, no answer will come any more
+        self._pair_resp_event.set()
         self.run_state_changed_cb()
 
     async def connect(self, num_tries: int = 3) -> None:
@@ -267,11 +269,20 @@ class Lamp:
                 f"Pairing: no answer from the lamp within {PAIR_TIMEOUT} seconds"
             )
             # not PAIRING any more, so the next connect() starts a new attempt
-            self._conn = Conn.UNPAIRED
+            if self._conn == Conn.PAIRING:
+                self._conn = Conn.UNPAIRED
         except BleakError as err:
             _LOGGER.error(f"Pairing: BleakError: {err}")
 
     async def disconnect(self) -> None:
+        job = self._connect_job
+        if job is not None and not job.done() and job is not asyncio.current_task():
+            # explicit disconnect (e.g. entity removed): stop a running attempt
+            job.cancel()
+            try:
+                await job
+            except asyncio.CancelledError:
+                pass
         if self._client is None:
             return
         try:
