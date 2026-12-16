@@ -240,6 +240,42 @@ class ConnectionTest(unittest.IsolatedAsyncioTestCase):
         lamp.notification_handler(0, bytes([0, yb.RES_PAIR, 0x01]) + bytes(15))
         self.assertEqual(lamp._conn, yb.Conn.UNPAIRED)
 
+    async def _connect_with_callback(self, callback):
+        old = FakeDevice("XMCTD_ab12", "AA:AA:AA:AA:AA:AA")
+        lamp = yb.Lamp(old, ble_device_callback=callback)
+        real_sleep = asyncio.sleep
+        seen = {}
+
+        async def fake_establish(client_class, device, name, **kwargs):
+            seen["device"] = device
+            seen["callback"] = kwargs.get("ble_device_callback")
+            return FakeClient(lamp)
+
+        async def fast_sleep(delay, *args):
+            await real_sleep(0)
+
+        with mock.patch.object(yb, "establish_connection", fake_establish), \
+                mock.patch.object(yb.asyncio, "sleep", fast_sleep):
+            await asyncio.wait_for(lamp.connect(), 2)
+        return old, seen
+
+    async def test_connect_uses_the_newest_ble_device(self):
+        new = FakeDevice("XMCTD_ab12", "AA:AA:AA:AA:AA:AA")  # e.g. another proxy
+        old, seen = await self._connect_with_callback(lambda: new)
+        self.assertIs(seen["device"], new)
+        self.assertIsNot(seen["device"], old)
+
+    async def test_retries_ask_for_the_newest_ble_device(self):
+        newest = FakeDevice("XMCTD_ab12", "AA:AA:AA:AA:AA:AA")
+        _, seen = await self._connect_with_callback(lambda: newest)
+        # bleak-retry-connector calls this before every new attempt
+        self.assertIs(seen["callback"](), newest)
+
+    async def test_missing_ble_device_keeps_the_old_one(self):
+        old, seen = await self._connect_with_callback(lambda: None)
+        self.assertIs(seen["device"], old)
+        self.assertIs(seen["callback"](), old)
+
     async def test_unanswered_button_request_allows_new_pairing(self):
         lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
         real_sleep = asyncio.sleep

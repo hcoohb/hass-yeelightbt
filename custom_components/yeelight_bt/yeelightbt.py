@@ -83,9 +83,16 @@ class Lamp:
     MODE_WHITE = 0x02
     MODE_FLOW = 0x03
 
-    def __init__(self, ble_device: BLEDevice):
+    def __init__(
+        self,
+        ble_device: BLEDevice,
+        ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+    ):
         self._client: BleakClient | None = None
         self._ble_device = ble_device
+        # returns the current BLEDevice (it changes when the lamp is seen by
+        # another adapter or bluetooth proxy), or None if none is known now
+        self._ble_device_callback = ble_device_callback
         self._mac = self._ble_device.address
         _LOGGER.debug(
             f"Initializing Yeelight Lamp {self._ble_device.name} ({self._mac})"
@@ -158,6 +165,14 @@ class Lamp:
         self._pair_resp_event.set()
         self.run_state_changed_cb()
 
+    def _current_ble_device(self) -> BLEDevice:
+        """Return the newest known BLEDevice, keep the old one if none is known."""
+        if self._ble_device_callback is not None:
+            device = self._ble_device_callback()
+            if device is not None:
+                self._ble_device = device
+        return self._ble_device
+
     async def connect(self, num_tries: int = 3) -> None:
         """Connect and pair; concurrent callers share one attempt."""
         if (
@@ -189,13 +204,15 @@ class Lamp:
             if self._client:
                 await self.disconnect()
 
-            _LOGGER.debug(f"Connecting now to {self._ble_device}:...")
+            device = self._current_ble_device()
+            _LOGGER.debug(f"Connecting now to {device}:...")
             self._client = await establish_connection(
                 BleakClient,
-                device=self._ble_device,
+                device=device,
                 name=self._mac,
                 disconnected_callback=self.diconnected_cb,
                 max_attempts=4,
+                ble_device_callback=self._current_ble_device,
             )
             _LOGGER.debug(
                 f"Client used is: {self._client}. Backend is {self._client._backend}"
