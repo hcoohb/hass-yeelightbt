@@ -104,9 +104,9 @@ class Lamp:
         self._state_callbacks: list[Callable[[], None]] = []
         self._conn = Conn.DISCONNECTED
         self._pair_resp_event = asyncio.Event()
-        # only one connection attempt at a time (poll and service calls overlap)
-        self._connect_lock = asyncio.Lock()
-        self._connect_task: asyncio.Task | None = None
+        # only one connection attempt at a time (poll and service calls overlap);
+        # callers arriving meanwhile share its result
+        self._connect_job: asyncio.Task | None = None
         self._read_service = False
         self._is_client_bluez = True
 
@@ -155,24 +155,22 @@ class Lamp:
         self.run_state_changed_cb()
 
     async def connect(self, num_tries: int = 3) -> None:
-        """Connect and pair; concurrent callers wait for the same attempt."""
+        """Connect and pair; concurrent callers share one attempt."""
         if (
             self._conn == Conn.PAIRED
             and self._client is not None
             and self._client.is_connected
         ):
             return
-        if self._connect_task is asyncio.current_task():
+        if self._connect_job is asyncio.current_task():
             # _connect() itself sends commands (state, version) that call
-            # connect() again. Waiting for our own lock would block forever,
+            # connect() again. Waiting for ourselves would block forever,
             # e.g. when the connection drops in the middle of the setup.
             return
-        async with self._connect_lock:
-            self._connect_task = asyncio.current_task()
-            try:
-                await self._connect()
-            finally:
-                self._connect_task = None
+        if self._connect_job is None or self._connect_job.done():
+            self._connect_job = asyncio.ensure_future(self._connect())
+        # shield: a cancelled caller must not abort the attempt of the others
+        await asyncio.shield(self._connect_job)
 
     async def _connect(self) -> None:
         if (

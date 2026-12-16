@@ -146,6 +146,26 @@ class ConnectionTest(unittest.IsolatedAsyncioTestCase):
             # the lock must be free again
             await asyncio.wait_for(lamp.connect(), 2)
 
+    async def test_concurrent_callers_share_a_failed_attempt(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        real_sleep = asyncio.sleep
+        calls = []
+
+        async def fake_establish(*args, **kwargs):
+            calls.append(1)
+            return FakeClient(lamp, pair_answer=None)  # lamp never answers
+
+        async def fast_sleep(delay, *args):
+            await real_sleep(0)
+
+        with mock.patch.object(yb, "establish_connection", fake_establish), \
+                mock.patch.object(yb, "PAIR_TIMEOUT", 0.05), \
+                mock.patch.object(yb.asyncio, "sleep", fast_sleep):
+            await asyncio.wait_for(
+                asyncio.gather(lamp.connect(), lamp.connect(), lamp.connect()), 2
+            )
+        self.assertEqual(len(calls), 1)
+
     async def test_unanswered_button_request_allows_new_pairing(self):
         lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
         real_sleep = asyncio.sleep
