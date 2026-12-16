@@ -106,6 +106,7 @@ class Lamp:
         self._pair_resp_event = asyncio.Event()
         # only one connection attempt at a time (poll and service calls overlap)
         self._connect_lock = asyncio.Lock()
+        self._connect_task: asyncio.Task | None = None
         self._read_service = False
         self._is_client_bluez = True
 
@@ -155,16 +156,23 @@ class Lamp:
 
     async def connect(self, num_tries: int = 3) -> None:
         """Connect and pair; concurrent callers wait for the same attempt."""
-        # Fast path without the lock: _connect() itself sends commands once the
-        # lamp is paired, and those commands call connect() again.
         if (
             self._conn == Conn.PAIRED
             and self._client is not None
             and self._client.is_connected
         ):
             return
+        if self._connect_task is asyncio.current_task():
+            # _connect() itself sends commands (state, version) that call
+            # connect() again. Waiting for our own lock would block forever,
+            # e.g. when the connection drops in the middle of the setup.
+            return
         async with self._connect_lock:
-            await self._connect()
+            self._connect_task = asyncio.current_task()
+            try:
+                await self._connect()
+            finally:
+                self._connect_task = None
 
     async def _connect(self) -> None:
         if (
@@ -260,6 +268,8 @@ class Lamp:
             _LOGGER.error(
                 f"Pairing: no answer from the lamp within {PAIR_TIMEOUT} seconds"
             )
+            # not PAIRING any more, so the next connect() starts a new attempt
+            self._conn = Conn.UNPAIRED
         except BleakError as err:
             _LOGGER.error(f"Pairing: BleakError: {err}")
 

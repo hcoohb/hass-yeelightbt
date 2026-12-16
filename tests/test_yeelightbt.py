@@ -64,13 +64,20 @@ class LampInitTest(unittest.TestCase):
 
 
 class FakeClient:
-    """Stand-in for a connected BleakClient; answers a pairing request."""
+    """Stand-in for a connected BleakClient; answers a pairing request.
+
+    pair_answer: byte the lamp answers to a pairing request (0x02 = success,
+    0x01 = "push the button", None = no answer).
+    drop_on_getstate: lose the connection when the state is requested.
+    """
 
     is_connected = True
     _backend = object()
 
-    def __init__(self, lamp=None):
+    def __init__(self, lamp=None, pair_answer=0x02, drop_on_getstate=False):
         self.lamp = lamp
+        self.pair_answer = pair_answer
+        self.drop_on_getstate = drop_on_getstate
         self.writes = []
 
     async def start_notify(self, *args):
@@ -81,10 +88,16 @@ class FakeClient:
 
     async def write_gatt_char(self, uuid, data):
         self.writes.append(bytes(data))
-        if self.lamp is not None and data[1] == yb.CMD_PAIR:
-            # lamp answers "pairing successful"
-            answer = bytes([0, yb.RES_PAIR, 0x02]) + bytes(15)
+        if (
+            self.lamp is not None
+            and data[1] == yb.CMD_PAIR
+            and self.pair_answer is not None
+        ):
+            answer = bytes([0, yb.RES_PAIR, self.pair_answer]) + bytes(15)
             self.lamp.notification_handler(0, answer)
+        if self.drop_on_getstate and data[1] == yb.CMD_GETSTATE:
+            self.is_connected = False
+            self.lamp.diconnected_cb(self)
 
 
 class ConnectionTest(unittest.IsolatedAsyncioTestCase):
@@ -115,6 +128,46 @@ class ConnectionTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(yb, "PAIR_TIMEOUT", 0.05):
             await asyncio.wait_for(lamp.pair(), 2)
         self.assertFalse(lamp.available)
+
+    async def test_connection_lost_during_setup_does_not_deadlock(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        real_sleep = asyncio.sleep
+
+        async def fake_establish(*args, **kwargs):
+            return FakeClient(lamp, drop_on_getstate=True)
+
+        async def fast_sleep(delay, *args):
+            await real_sleep(0)
+
+        with mock.patch.object(yb, "establish_connection", fake_establish), \
+                mock.patch.object(yb.asyncio, "sleep", fast_sleep):
+            await asyncio.wait_for(lamp.connect(), 2)
+            self.assertFalse(lamp.available)
+            # the lock must be free again
+            await asyncio.wait_for(lamp.connect(), 2)
+
+    async def test_unanswered_button_request_allows_new_pairing(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        real_sleep = asyncio.sleep
+        clients = [
+            FakeClient(lamp, pair_answer=0x01),  # "push the button", then silence
+            FakeClient(lamp, pair_answer=0x02),
+        ]
+
+        async def fake_establish(*args, **kwargs):
+            return clients.pop(0)
+
+        async def fast_sleep(delay, *args):
+            await real_sleep(0)
+
+        with mock.patch.object(yb, "establish_connection", fake_establish), \
+                mock.patch.object(yb, "PAIR_TIMEOUT", 0.05), \
+                mock.patch.object(yb.asyncio, "sleep", fast_sleep):
+            await asyncio.wait_for(lamp.connect(), 2)
+            self.assertFalse(lamp.available)
+            self.assertEqual(lamp._conn, yb.Conn.UNPAIRED)
+            await asyncio.wait_for(lamp.connect(), 2)
+        self.assertTrue(lamp.available)
 
 
 if __name__ == "__main__":
