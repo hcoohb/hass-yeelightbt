@@ -21,6 +21,10 @@ from bleak_retry_connector import establish_connection
 NOTIFY_UUID = "8f65073d-9f57-4aaa-afea-397d19d5bbeb"
 CONTROL_UUID = "aa7d3f34-2d4f-41e0-807f-52fbf8cf7443"
 
+# Seconds to wait for the lamp to answer a pairing request. The lamp may ask
+# to push its little button first, so this must not be too short.
+PAIR_TIMEOUT = 30
+
 COMMAND_STX = 0x43
 CMD_PAIR = 0x67
 CMD_PAIR_ON = 0x02
@@ -100,6 +104,8 @@ class Lamp:
         self._state_callbacks: list[Callable[[], None]] = []
         self._conn = Conn.DISCONNECTED
         self._pair_resp_event = asyncio.Event()
+        # only one connection attempt at a time (poll and service calls overlap)
+        self._connect_lock = asyncio.Lock()
         self._read_service = False
         self._is_client_bluez = True
 
@@ -148,6 +154,19 @@ class Lamp:
         self.run_state_changed_cb()
 
     async def connect(self, num_tries: int = 3) -> None:
+        """Connect and pair; concurrent callers wait for the same attempt."""
+        # Fast path without the lock: _connect() itself sends commands once the
+        # lamp is paired, and those commands call connect() again.
+        if (
+            self._conn == Conn.PAIRED
+            and self._client is not None
+            and self._client.is_connected
+        ):
+            return
+        async with self._connect_lock:
+            await self._connect()
+
+    async def _connect(self) -> None:
         if (
             self._client and not self._client.is_connected
         ):  # check the connection has not dropped
@@ -236,9 +255,11 @@ class Lamp:
             self._pair_resp_event.clear()
             await self._client.write_gatt_char(CONTROL_UUID, bits)
             # wait after pairing to receive notif of pair result:
-            await self._pair_resp_event.wait()
+            await asyncio.wait_for(self._pair_resp_event.wait(), PAIR_TIMEOUT)
         except asyncio.TimeoutError:
-            _LOGGER.error("Pairing: Timeout error")
+            _LOGGER.error(
+                f"Pairing: no answer from the lamp within {PAIR_TIMEOUT} seconds"
+            )
         except BleakError as err:
             _LOGGER.error(f"Pairing: BleakError: {err}")
 

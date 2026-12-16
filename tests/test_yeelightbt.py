@@ -1,5 +1,7 @@
 """Regression tests for issue #83: discovery must survive devices without a name."""
+import asyncio
 import unittest
+from unittest import mock
 
 from tests.helpers import FakeDevice, FakeScanner, load_yeelightbt
 
@@ -59,6 +61,60 @@ class LampInitTest(unittest.TestCase):
     def test_lamp_with_unnamed_device_does_not_crash(self):
         lamp = yb.Lamp(FakeDevice(None))
         self.assertEqual(lamp._model, yb.MODEL_UNKNOWN)
+
+
+class FakeClient:
+    """Stand-in for a connected BleakClient; answers a pairing request."""
+
+    is_connected = True
+    _backend = object()
+
+    def __init__(self, lamp=None):
+        self.lamp = lamp
+        self.writes = []
+
+    async def start_notify(self, *args):
+        pass
+
+    async def disconnect(self):
+        pass
+
+    async def write_gatt_char(self, uuid, data):
+        self.writes.append(bytes(data))
+        if self.lamp is not None and data[1] == yb.CMD_PAIR:
+            # lamp answers "pairing successful"
+            answer = bytes([0, yb.RES_PAIR, 0x02]) + bytes(15)
+            self.lamp.notification_handler(0, answer)
+
+
+class ConnectionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_connects_open_one_connection(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        real_sleep = asyncio.sleep
+        calls = []
+
+        async def fake_establish(*args, **kwargs):
+            calls.append(1)
+            for _ in range(3):
+                await real_sleep(0)  # let the other caller run in between
+            return FakeClient(lamp)
+
+        async def fast_sleep(delay, *args):
+            await real_sleep(0)
+
+        with mock.patch.object(yb, "establish_connection", fake_establish), \
+                mock.patch.object(yb.asyncio, "sleep", fast_sleep):
+            await asyncio.gather(lamp.connect(), lamp.connect())
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(lamp.available)
+
+    async def test_pairing_without_answer_times_out(self):
+        lamp = yb.Lamp(FakeDevice("XMCTD_ab12"))
+        lamp._client = FakeClient(None)  # never answers
+        lamp._conn = yb.Conn.UNPAIRED
+        with mock.patch.object(yb, "PAIR_TIMEOUT", 0.05):
+            await asyncio.wait_for(lamp.pair(), 2)
+        self.assertFalse(lamp.available)
 
 
 if __name__ == "__main__":
