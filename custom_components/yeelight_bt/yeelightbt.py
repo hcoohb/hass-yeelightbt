@@ -58,8 +58,11 @@ class Conn(enum.Enum):
 _LOGGER = logging.getLogger(__name__)
 
 
-def model_from_name(ble_name: str) -> str:
+def model_from_name(ble_name: str | None) -> str:
+    """Return the lamp model for a BLE name; unnamed devices are unknown."""
     model = MODEL_UNKNOWN
+    if not ble_name:
+        return model
     if ble_name.startswith("XMCTD_"):
         model = MODEL_BEDSIDE
     if ble_name.startswith("yeelight_ms"):
