@@ -236,7 +236,8 @@ class Lamp:
             self._pair_resp_event.clear()
             await self._client.write_gatt_char(CONTROL_UUID, bits)
             # wait after pairing to receive notif of pair result:
-            await self._pair_resp_event.wait()
+            # time limit so a lost reply cannot block updates forever
+            await asyncio.wait_for(self._pair_resp_event.wait(), timeout=5)
         except asyncio.TimeoutError:
             _LOGGER.error("Pairing: Timeout error")
         except BleakError as err:
