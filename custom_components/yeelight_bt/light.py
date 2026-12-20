@@ -75,7 +75,7 @@ class YeelightBT(LightEntity):
         self.entity_id = generate_entity_id(ENTITY_ID_FORMAT, self._name, [])
         self._is_on = False
         self._rgb = (0, 0, 0)
-        self._ct = 0
+        self._color_mode: ColorMode | None = None
         self._brightness = 0
         self._effect_list = LIGHT_EFFECT_LIST
         self._effect = "none"
@@ -167,11 +167,6 @@ class YeelightBT(LightEntity):
         """
         return color_RGB_to_hs(*self._rgb)
 
-    @property
-    def color_temp(self) -> int:
-        """Return the CT color temperature in Kelvin."""
-        return self._attr_color_temp_kelvin
-
     # @property
     # def effect_list(self):
     #     """Return the list of supported effects."""
@@ -204,9 +199,21 @@ class YeelightBT(LightEntity):
         """Return the current color mode of the light."""
         if self._dev.model == MODEL_CANDELA:
             return ColorMode.BRIGHTNESS
-        if self._ct > 0:
-            return ColorMode.COLOR_TEMP
-        return ColorMode.HS        
+        if self._color_mode is not None:
+            return self._color_mode
+        return ColorMode.HS
+
+    def _clamp_kelvin(self, kelvin: float) -> int:
+        """Keep kelvin inside the supported range."""
+        return max(
+            self._attr_min_color_temp_kelvin,
+            min(self._attr_max_color_temp_kelvin, int(round(kelvin))),
+        )
+
+    @staticmethod
+    def _dev_to_ha_brightness(brightness_dev: int) -> int:
+        """Convert lamp brightness 0..100 -> HA brightness 0..255."""
+        return int(round(255.0 * brightness_dev / 100))
 
     def _status_cb(self) -> None:
         _LOGGER.debug("Got state notification from the lamp")
@@ -215,13 +222,18 @@ class YeelightBT(LightEntity):
             self.async_write_ha_state()
             return
 
-        self._brightness = int(round(255.0 * self._dev.brightness / 100))
+        self._brightness = self._dev_to_ha_brightness(self._dev.brightness)
         self._is_on = self._dev.is_on
-        if self._dev.mode == self._dev.MODE_WHITE:
-            self._attr_color_temp_kelvin = int(self.scale_temp_reversed(self._dev.temperature))
+        if self._dev.model == MODEL_CANDELA:
+            self._color_mode = ColorMode.BRIGHTNESS
+        elif self._dev.mode == self._dev.MODE_WHITE:
+            self._color_mode = ColorMode.COLOR_TEMP
+            self._attr_color_temp_kelvin = self._clamp_kelvin(
+                self.scale_temp_reversed(self._dev.temperature)
+            )
             self._rgb = (0, 0, 0)
         else:
-            self._ct = 0
+            self._color_mode = ColorMode.HS
             self._rgb = self._dev.color
         self.async_write_ha_state()
 
@@ -248,7 +260,9 @@ class YeelightBT(LightEntity):
                 return
         else:
             brightness = self._brightness
-        brightness_dev = int(round(brightness * 1.0 / 255 * 100))
+        # self._brightness is 0..255; never send 0 with a color/temperature
+        # command (0 is handled above as "turn off").
+        brightness_dev = max(1, min(100, int(round(brightness * 1.0 / 255 * 100))))
 
         # ATTR cannot be set while light is off, so turn it on first
         if not self._is_on:
@@ -268,7 +282,9 @@ class YeelightBT(LightEntity):
             )
             await self._dev.set_color(*rgb, brightness=brightness_dev)
             # assuming new state before lamp update comes through:
-            self._brightness = brightness_dev
+            self._brightness = self._dev_to_ha_brightness(brightness_dev)
+            self._color_mode = ColorMode.HS
+            self.async_write_ha_state()
             await asyncio.sleep(0.7)  # give time to transition before HA request update
             return
 
@@ -279,9 +295,11 @@ class YeelightBT(LightEntity):
                 f"Trying to set temp:{scaled_temp_in_k} with brightness:{brightness_dev}"
             )
             await self._dev.set_temperature(scaled_temp_in_k, brightness=brightness_dev)
-            self._attr_color_temp_kelvin = temp_in_k
+            self._attr_color_temp_kelvin = self._clamp_kelvin(temp_in_k)
             # assuming new state before lamp update comes through:
-            self._brightness = brightness_dev
+            self._brightness = self._dev_to_ha_brightness(brightness_dev)
+            self._color_mode = ColorMode.COLOR_TEMP
+            self.async_write_ha_state()
             await asyncio.sleep(0.7)  # give time to transition before HA request update
             return
 
@@ -289,18 +307,21 @@ class YeelightBT(LightEntity):
             _LOGGER.debug(f"Trying to set brightness: {brightness_dev}")
             await self._dev.set_brightness(brightness_dev)
             # assuming new state before lamp update comes through:
-            self._brightness = int(round(float(brightness_dev) * 2.55))
+            self._brightness = self._dev_to_ha_brightness(brightness_dev)
+            self.async_write_ha_state()
             await asyncio.sleep(0.7)  # give time to transition before HA request update
             return
 
         # if ATTR_EFFECT in kwargs:
         #    self._effect = kwargs[ATTR_EFFECT]
+        self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: int) -> None:
         """Turn the light off."""
 
         await self._dev.turn_off()
         self._is_on = False
+        self.async_write_ha_state()
 
     def scale_temp(self, temp: int) -> int:
         """Scale the temperature so that the white in HA UI correspond to the
