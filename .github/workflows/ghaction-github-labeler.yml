@@ -2,20 +2,28 @@ name: Label Manager
 
 on:
   push:
+    # branches only: a tag push has no previous commit, so the path filter
+    # would always match
+    branches:
+      - "**"
     paths:
       # run only when labels files is modified
       - ".github/labels.yml"
+  workflow_dispatch:
 
 jobs:
   labeler:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Run Labeler
         if: success()
-        uses: crazy-max/ghaction-github-labeler@v4
+        uses: crazy-max/ghaction-github-labeler@v5
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           yaml-file: .github/labels.yml

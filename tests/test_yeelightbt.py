@@ -1,4 +1,5 @@
 """Regression tests for issue #83: discovery must survive devices without a name."""
+
 import unittest
 
 from tests.helpers import FakeDevice, FakeScanner, load_yeelightbt

@@ -1,4 +1,5 @@
 """Helpers to test yeelightbt.py without Home Assistant, bleak or hardware."""
+
 from __future__ import annotations
 
 import importlib.util
@@ -7,10 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 MODULE_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "custom_components"
-    / "yeelight_bt"
-    / "yeelightbt.py"
+    Path(__file__).resolve().parent.parent / "custom_components" / "yeelight_bt" / "yeelightbt.py"
 )
 
 _STUBBED = (
