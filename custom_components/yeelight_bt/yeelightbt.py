@@ -65,7 +65,8 @@ def model_from_name(ble_name: str | None) -> str:
         return model
     if ble_name.startswith("XMCTD_"):
         model = MODEL_BEDSIDE
-    if ble_name.startswith("yeelight_ms"):
+    # The Yeelight app renames a Candela to "yl_candela" when it pairs with it.
+    if ble_name.startswith(("yeelight_ms", "yl_candela")):
         model = MODEL_CANDELA
     return model
 
