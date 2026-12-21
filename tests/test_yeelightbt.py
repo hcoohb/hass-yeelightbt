@@ -13,6 +13,9 @@ class ModelFromNameTest(unittest.TestCase):
     def test_yeelight_ms_is_candela(self):
         self.assertEqual(yb.model_from_name("yeelight_ms_x"), yb.MODEL_CANDELA)
 
+    def test_yl_candela_is_candela(self):
+        self.assertEqual(yb.model_from_name("yl_candela"), yb.MODEL_CANDELA)
+
     def test_other_name_is_unknown(self):
         self.assertEqual(yb.model_from_name("Foo"), yb.MODEL_UNKNOWN)
 

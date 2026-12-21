@@ -9,6 +9,10 @@
     {
       "connectable": true,
       "local_name": "yeelight_ms*"
+    },
+    {
+      "connectable": true,
+      "local_name": "yl_candela*"
     }
   ],
   "codeowners": ["@hcoohb"],
