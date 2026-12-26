@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import homeassistant.helpers.config_validation as cv
@@ -17,6 +18,7 @@ from homeassistant.components.light import (  # ATTR_EFFECT,; SUPPORT_EFFECT,
     LightEntityFeature,
     ColorMode,
 )
+from homeassistant.components.bluetooth import async_ble_device_from_address
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC, CONF_NAME, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
@@ -61,14 +63,25 @@ async def async_setup_entry(
     name = config_entry.data.get(CONF_NAME) or DOMAIN
     ble_device = hass.data[DOMAIN][config_entry.entry_id]
 
-    entity = YeelightBT(name, ble_device)
+    def current_ble_device() -> BLEDevice | None:
+        """The lamp may be seen by another adapter or proxy later on."""
+        return async_ble_device_from_address(
+            hass, ble_device.address.upper(), connectable=True
+        )
+
+    entity = YeelightBT(name, ble_device, current_ble_device)
     async_add_entities([entity])
 
 
 class YeelightBT(LightEntity):
     """Representation of a light."""
 
-    def __init__(self, name: str, ble_device: BLEDevice) -> None:
+    def __init__(
+        self,
+        name: str,
+        ble_device: BLEDevice,
+        ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+    ) -> None:
         """Initialize the light."""
         self._name = name
         self._mac = ble_device.address
@@ -82,7 +95,7 @@ class YeelightBT(LightEntity):
         self._available = False
 
         _LOGGER.info(f"Initializing YeelightBT Entity: {self.name}, {self._mac}")
-        self._dev = Lamp(ble_device)
+        self._dev = Lamp(ble_device, ble_device_callback)
         self._dev.add_callback_on_state_changed(self._status_cb)
         self._prop_min_max = self._dev.get_prop_min_max()
         self._attr_min_color_temp_kelvin = self._prop_min_max["temperature"]["min"]

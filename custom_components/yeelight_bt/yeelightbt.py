@@ -21,6 +21,10 @@ from bleak_retry_connector import establish_connection
 NOTIFY_UUID = "8f65073d-9f57-4aaa-afea-397d19d5bbeb"
 CONTROL_UUID = "aa7d3f34-2d4f-41e0-807f-52fbf8cf7443"
 
+# Seconds to wait for the lamp to answer a pairing request. The lamp may ask
+# to push its little button first, so this must not be too short.
+PAIR_TIMEOUT = 30
+
 COMMAND_STX = 0x43
 CMD_PAIR = 0x67
 CMD_PAIR_ON = 0x02
@@ -79,9 +83,16 @@ class Lamp:
     MODE_WHITE = 0x02
     MODE_FLOW = 0x03
 
-    def __init__(self, ble_device: BLEDevice):
+    def __init__(
+        self,
+        ble_device: BLEDevice,
+        ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+    ):
         self._client: BleakClient | None = None
         self._ble_device = ble_device
+        # returns the current BLEDevice (it changes when the lamp is seen by
+        # another adapter or bluetooth proxy), or None if none is known now
+        self._ble_device_callback = ble_device_callback
         self._mac = self._ble_device.address
         _LOGGER.debug(
             f"Initializing Yeelight Lamp {self._ble_device.name} ({self._mac})"
@@ -100,6 +111,11 @@ class Lamp:
         self._state_callbacks: list[Callable[[], None]] = []
         self._conn = Conn.DISCONNECTED
         self._pair_resp_event = asyncio.Event()
+        # only one connection attempt at a time (poll and service calls overlap);
+        # callers arriving meanwhile share its result
+        self._connect_job: asyncio.Task | None = None
+        # True while pair() waits for the answer of the lamp
+        self._pairing_active = False
         self._read_service = False
         self._is_client_bluez = True
 
@@ -145,9 +161,37 @@ class Lamp:
         #     return
         self._mode = None  # lamp not available
         self._conn = Conn.DISCONNECTED
+        # end a pairing wait in progress, no answer will come any more
+        self._pair_resp_event.set()
         self.run_state_changed_cb()
 
+    def _current_ble_device(self) -> BLEDevice:
+        """Return the newest known BLEDevice, keep the old one if none is known."""
+        if self._ble_device_callback is not None:
+            device = self._ble_device_callback()
+            if device is not None:
+                self._ble_device = device
+        return self._ble_device
+
     async def connect(self, num_tries: int = 3) -> None:
+        """Connect and pair; concurrent callers share one attempt."""
+        if (
+            self._conn == Conn.PAIRED
+            and self._client is not None
+            and self._client.is_connected
+        ):
+            return
+        if self._connect_job is asyncio.current_task():
+            # _connect() itself sends commands (state, version) that call
+            # connect() again. Waiting for ourselves would block forever,
+            # e.g. when the connection drops in the middle of the setup.
+            return
+        if self._connect_job is None or self._connect_job.done():
+            self._connect_job = asyncio.ensure_future(self._connect())
+        # shield: a cancelled caller must not abort the attempt of the others
+        await asyncio.shield(self._connect_job)
+
+    async def _connect(self) -> None:
         if (
             self._client and not self._client.is_connected
         ):  # check the connection has not dropped
@@ -160,13 +204,15 @@ class Lamp:
             if self._client:
                 await self.disconnect()
 
-            _LOGGER.debug(f"Connecting now to {self._ble_device}:...")
+            device = self._current_ble_device()
+            _LOGGER.debug(f"Connecting now to {device}:...")
             self._client = await establish_connection(
                 BleakClient,
-                device=self._ble_device,
+                device=device,
                 name=self._mac,
                 disconnected_callback=self.diconnected_cb,
                 max_attempts=4,
+                ble_device_callback=self._current_ble_device,
             )
             _LOGGER.debug(
                 f"Client used is: {self._client}. Backend is {self._client._backend}"
@@ -206,6 +252,10 @@ class Lamp:
                 # since we have no feedback
                 # we wait longer on first connection in case need to push button...
                 await asyncio.sleep(0.3 if self.versions else 10)
+                if self._client is None or not self._client.is_connected:
+                    # connection lost while waiting: do not claim to be paired
+                    _LOGGER.debug("Connection lost while waiting after pairing")
+                    return
                 # now we are assuming that we paired successfully
                 self._conn = Conn.PAIRED
                 # ensure we get state straight away after connection
@@ -234,15 +284,31 @@ class Lamp:
                 await self._client.write_gatt_char(CONTROL_UUID, bits)
                 return
             self._pair_resp_event.clear()
+            self._pairing_active = True
             await self._client.write_gatt_char(CONTROL_UUID, bits)
             # wait after pairing to receive notif of pair result:
-            await self._pair_resp_event.wait()
+            await asyncio.wait_for(self._pair_resp_event.wait(), PAIR_TIMEOUT)
         except asyncio.TimeoutError:
-            _LOGGER.error("Pairing: Timeout error")
+            _LOGGER.error(
+                f"Pairing: no answer from the lamp within {PAIR_TIMEOUT} seconds"
+            )
+            # not PAIRING any more, so the next connect() starts a new attempt
+            if self._conn == Conn.PAIRING:
+                self._conn = Conn.UNPAIRED
         except BleakError as err:
             _LOGGER.error(f"Pairing: BleakError: {err}")
+        finally:
+            self._pairing_active = False
 
     async def disconnect(self) -> None:
+        job = self._connect_job
+        if job is not None and not job.done() and job is not asyncio.current_task():
+            # explicit disconnect (e.g. entity removed): stop a running attempt
+            job.cancel()
+            try:
+                await job
+            except asyncio.CancelledError:
+                pass
         if self._client is None:
             return
         try:
@@ -413,7 +479,11 @@ class Lamp:
 
         if res_type == RES_PAIR:  # pairing result
             pair_mode = struct.unpack("xxB15x", data)[0]
-            if pair_mode == 0x01:  # The lamp is requesting pairing. push small button!
+            if pair_mode == 0x01 and not self._pairing_active:
+                # too late: nobody waits for the answer any more. Do not enter
+                # PAIRING, as that would block every new connection attempt.
+                _LOGGER.debug("Ignoring late pairing request of the lamp")
+            elif pair_mode == 0x01:  # The lamp is requesting pairing. push small button!
                 _LOGGER.error(
                     "Yeelight pairing request: Push the little button of the lamp now! (All commands will be ignored until the lamp is paired)"
                 )
