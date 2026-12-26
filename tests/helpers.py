@@ -34,6 +34,9 @@ def load_yeelightbt():
                 __import__(name)
             except ImportError:
                 sys.modules[name] = mock.MagicMock()
+    if isinstance(sys.modules["bleak"], mock.MagicMock):
+        # `except BleakError` needs a real exception class
+        sys.modules["bleak"].BleakError = type("BleakError", (Exception,), {})
     spec = importlib.util.spec_from_file_location("yeelightbt_under_test", MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
