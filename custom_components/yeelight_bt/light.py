@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
+from homeassistant.components import bluetooth
 from homeassistant.components.light import (  # ATTR_EFFECT,; SUPPORT_EFFECT,
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
@@ -20,6 +21,7 @@ from homeassistant.components.light import (  # ATTR_EFFECT,; SUPPORT_EFFECT,
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_MAC, CONF_NAME, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import generate_entity_id
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util.color import color_hs_to_RGB, color_RGB_to_hs
@@ -60,15 +62,25 @@ async def async_setup_entry(
     )
     name = config_entry.data.get(CONF_NAME) or DOMAIN
     ble_device = hass.data[DOMAIN][config_entry.entry_id]
+    address = ble_device.address
 
-    entity = YeelightBT(name, ble_device)
+    def current_ble_device() -> BLEDevice | None:
+        """Return the lamp as Home Assistant sees it now."""
+        return bluetooth.async_ble_device_from_address(hass, address, connectable=True)
+
+    entity = YeelightBT(name, ble_device, current_ble_device)
     async_add_entities([entity])
 
 
 class YeelightBT(LightEntity):
     """Representation of a light."""
 
-    def __init__(self, name: str, ble_device: BLEDevice) -> None:
+    def __init__(
+        self,
+        name: str,
+        ble_device: BLEDevice,
+        ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+    ) -> None:
         """Initialize the light."""
         self._name = name
         self._mac = ble_device.address
@@ -82,7 +94,7 @@ class YeelightBT(LightEntity):
         self._available = False
 
         _LOGGER.info(f"Initializing YeelightBT Entity: {self.name}, {self._mac}")
-        self._dev = Lamp(ble_device)
+        self._dev = Lamp(ble_device, ble_device_callback)
         self._dev.add_callback_on_state_changed(self._status_cb)
         self._prop_min_max = self._dev.get_prop_min_max()
         self._attr_min_color_temp_kelvin = self._prop_min_max["temperature"]["min"]
@@ -252,7 +264,7 @@ class YeelightBT(LightEntity):
 
         # ATTR cannot be set while light is off, so turn it on first
         if not self._is_on:
-            await self._dev.turn_on()
+            self._sent(await self._dev.turn_on())
             if any(
                 keyword in kwargs
                 for keyword in (ATTR_HS_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_BRIGHTNESS)
@@ -266,7 +278,7 @@ class YeelightBT(LightEntity):
             _LOGGER.debug(
                 f"Trying to set color RGB:{rgb} with brighntess:{brightness_dev}"
             )
-            await self._dev.set_color(*rgb, brightness=brightness_dev)
+            self._sent(await self._dev.set_color(*rgb, brightness=brightness_dev))
             # assuming new state before lamp update comes through:
             self._brightness = brightness_dev
             await asyncio.sleep(0.7)  # give time to transition before HA request update
@@ -278,7 +290,11 @@ class YeelightBT(LightEntity):
             _LOGGER.debug(
                 f"Trying to set temp:{scaled_temp_in_k} with brightness:{brightness_dev}"
             )
-            await self._dev.set_temperature(scaled_temp_in_k, brightness=brightness_dev)
+            self._sent(
+                await self._dev.set_temperature(
+                    scaled_temp_in_k, brightness=brightness_dev
+                )
+            )
             self._attr_color_temp_kelvin = temp_in_k
             # assuming new state before lamp update comes through:
             self._brightness = brightness_dev
@@ -287,7 +303,7 @@ class YeelightBT(LightEntity):
 
         if ATTR_BRIGHTNESS in kwargs:
             _LOGGER.debug(f"Trying to set brightness: {brightness_dev}")
-            await self._dev.set_brightness(brightness_dev)
+            self._sent(await self._dev.set_brightness(brightness_dev))
             # assuming new state before lamp update comes through:
             self._brightness = int(round(float(brightness_dev) * 2.55))
             await asyncio.sleep(0.7)  # give time to transition before HA request update
@@ -299,8 +315,15 @@ class YeelightBT(LightEntity):
     async def async_turn_off(self, **kwargs: int) -> None:
         """Turn the light off."""
 
-        await self._dev.turn_off()
+        self._sent(await self._dev.turn_off())
         self._is_on = False
+
+    def _sent(self, success: bool) -> None:
+        """Fail the action if the lamp did not get the command."""
+        if not success:
+            raise HomeAssistantError(
+                f"Could not send the command to {self._name} ({self._mac})"
+            )
 
     def scale_temp(self, temp: int) -> int:
         """Scale the temperature so that the white in HA UI correspond to the
